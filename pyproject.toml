@@ -90,7 +90,7 @@ markers = [
 
 [tool.ruff]
 line-length = 88
-target-version = "py311"
+target-version = "py312"
 extend-exclude = [".venv", "venv", "build", "dist"]
 
 [tool.ruff.lint]

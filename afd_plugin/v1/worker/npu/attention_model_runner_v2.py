@@ -422,6 +422,7 @@ class AFDNPUAttentionModelRunnerV2(AFDMetadataProviderMixin, NPUModelRunnerV2):
         # AscendInputBatch in both native dummy/capture branches.
         try:
             with (
+                self.connector.attention_step(),
                 _use_afd_capture_input_preparation(self, event_tracker),
                 _use_afd_ubatch_preparation(self, event_tracker),
                 use_afd_metadata_provider(

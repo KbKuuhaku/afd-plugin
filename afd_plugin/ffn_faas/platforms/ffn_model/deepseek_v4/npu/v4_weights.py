@@ -170,7 +170,7 @@ class V4RoutedWeightOwner(nn.Module):
                 enable_eplb=parallel.enable_eplb,
                 enable_elastic_ep=parallel.enable_elastic_ep,
                 redundant_experts=parallel.eplb_config.num_redundant_experts,
-                dynamic_eplb=routed.dynamic_eplb,
+                dynamic_eplb=getattr(routed, "dynamic_eplb", False),
             )
             scheme = routed.quant_method.quant_method
             if scheme.quant_type != QuantType.W4A8:

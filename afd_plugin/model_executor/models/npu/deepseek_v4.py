@@ -41,10 +41,7 @@ from afd_plugin.model_executor.models._weight_utils import (
     filter_role_weights,
     layer_weight_path,
 )
-from afd_plugin.model_executor.models.model_utils import (
-    AFDCausalLMHooks,
-    AFDModelHooks,
-)
+from afd_plugin.model_executor.models.model_utils import AFDCausalLMHooks, AFDModelHooks
 
 try:
     from vllm_ascend.models.deepseek_v4 import model as native
@@ -277,9 +274,7 @@ class AFDDeepseekV4DecoderLayer(native.DeepseekV4DecoderLayer):
         if getattr(config, "compress_ratios", None) is None:
             # `vllm.transformers_utils.deepseek_v4_utils` only exists on
             # main (added by #61392), so keep the import lazy.
-            from vllm.transformers_utils.deepseek_v4_utils import (
-                get_compress_ratios,
-            )
+            from vllm.transformers_utils.deepseek_v4_utils import get_compress_ratios
 
             compress_ratios = get_compress_ratios(config)
             if compress_ratios:
@@ -728,7 +723,10 @@ class AFDDeepseekV4ForCausalLM(
             if experts.quant_type != QuantType.W8A8:
                 continue
             owner = cast("AscendRoutedExperts", experts.routed_experts)
-            if owner.dynamic_eplb or "w13_weight_scale_fp32" in owner.__dict__:
+            if (
+                getattr(owner, "dynamic_eplb", False)
+                or "w13_weight_scale_fp32" in owner.__dict__
+            ):
                 continue
             owner.w13_weight_scale_fp32 = cast(
                 torch.Tensor, owner.w13_weight_scale
@@ -793,7 +791,7 @@ def _extract_quantized_expert_weights(
         moe = cast("native.DeepseekV4MoE", layer.mlp)
         experts = cast("AscendMoERunner", moe.experts)
         owner = cast("AscendRoutedExperts", experts.routed_experts)
-        if owner.dynamic_eplb:
+        if getattr(owner, "dynamic_eplb", False):
             raise ValueError(
                 f"layered GMM layer {layer.layer_idx}: dynamic EPLB is unsupported"
             )

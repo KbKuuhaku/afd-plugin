@@ -139,7 +139,7 @@ def validate_async_cam_attention_graph(vllm_config: VllmConfig) -> None:
     parallel = vllm_config.parallel_config
     # Ascend exposes the MRV2 selection through its VllmConfig platform patch.
     if (
-        not vllm_config.use_v2_model_runner
+        not getattr(vllm_config, "use_v2_model_runner", True)
         or model.hf_text_config.model_type != "deepseek_v4"
     ):
         raise RuntimeError("Async CAM Attention graph requires MRV2 DeepSeek-V4")
@@ -235,9 +235,7 @@ def validate_gpu_model_runner_v2_config(
     # Keep importing this CPU-safe validation module independent of the vLLM
     # model-wrapper package; the validator itself runs only after vLLM config
     # construction.
-    from afd_plugin.model_executor.models.model_utils import (
-        has_afd_model_registration,
-    )
+    from afd_plugin.model_executor.models.model_utils import has_afd_model_registration
 
     if not has_afd_model_registration(vllm_config.model_config):
         raise RuntimeError("AFD ModelRunnerV2 requires a registered AFD model")
@@ -254,7 +252,7 @@ def validate_npu_model_runner_v2_config(
     """Validate the supported Ascend NPU ModelRunnerV2 deployment."""
 
     # Check the MRV2 selection supplied by the Ascend platform patch.
-    if not vllm_config.use_v2_model_runner:
+    if not getattr(vllm_config, "use_v2_model_runner", True):
         raise RuntimeError("AFD NPU requires ModelRunnerV2")
     afd_config = parse_afd_config(vllm_config, expected_role=expected_role)
     if device_type != "npu":
@@ -347,9 +345,7 @@ def validate_npu_model_runner_v2_config(
                 f"FULL_DECODE_ONLY; got {graph_mode!r}.",
             )
 
-    from afd_plugin.model_executor.models.model_utils import (
-        has_afd_model_registration,
-    )
+    from afd_plugin.model_executor.models.model_utils import has_afd_model_registration
 
     if not has_afd_model_registration(vllm_config.model_config):
         raise RuntimeError("AFD ModelRunnerV2 requires a registered AFD model")

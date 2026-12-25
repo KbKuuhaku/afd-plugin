@@ -15,8 +15,8 @@ def patched_activation(source: str) -> str:
         source = source.replace(f'"{header}"', f'"utils/{header}"')
 
     source, multipliers = re.subn(
-        r"127\.0f / rowAbsMax",
-        "1.0f / (rowAbsMax / 127.0f)",
+        r"127\.0f / (rowAbsMax|maximum)\b",
+        r"1.0f / (\1 / 127.0f)",
         source,
     )
     source, legacy_multipliers = re.subn(
@@ -24,7 +24,7 @@ def patched_activation(source: str) -> str:
         "(GMubDequantScale > 0.0f ? 1.0f / (GMubDequantScale / 127.f) : 0.0f)",
         source,
     )
-    if multipliers + legacy_multipliers != 1:
+    if multipliers + legacy_multipliers < 1:
         raise ValueError("unsupported CANN activation scale calculation")
 
     pattern = (
@@ -39,7 +39,7 @@ def patched_activation(source: str) -> str:
         r"AscendC::Cast(ubQuantF16, \1, AscendC::RoundMode::CAST_RINT, \2);",
         source,
     )
-    if casts != 1:
+    if casts < 1:
         raise ValueError("unsupported CANN activation quantization sequence")
     source = re.sub(r"^\s*auto ubQuantS32 = .*?;\n", "\n", source, flags=re.MULTILINE)
     return source

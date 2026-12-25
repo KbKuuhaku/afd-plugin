@@ -73,7 +73,9 @@ def extract_mega_expert_weights(
         moe = layer.mlp
         experts = moe.experts
         owner = experts.routed_experts
-        if experts.quant_type != QuantType.W4A8MXFP or owner.dynamic_eplb:
+        if experts.quant_type != QuantType.W4A8MXFP or getattr(
+            owner, "dynamic_eplb", False
+        ):
             raise ValueError("Mega routed experts require static W4A8 MXFP weights")
         local = moe.n_local_physical_experts
         if moe.ep_rank != rank or moe.physical_expert_start != rank * local:
