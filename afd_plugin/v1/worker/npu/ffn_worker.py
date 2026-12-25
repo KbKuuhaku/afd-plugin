@@ -34,6 +34,7 @@ from afd_plugin.compat.npu import (
     npu_afd_num_ubatches,
 )
 from afd_plugin.compat.npu.ops import ensure_afd_async_ops_available
+from afd_plugin.compat.npu.recorder import create_ffn_profile_recorder
 from afd_plugin.config import AFD_ASYNC_CONNECTOR, MEGA_CONNECTOR, parse_afd_config
 from afd_plugin.connectors import AFDConnectorFactory
 from afd_plugin.connectors.npu.async_cam import CAMAsyncAFDConnector
@@ -222,9 +223,15 @@ class AFDNPUFFNWorker(NPUWorker):
         if isinstance(self.model_runner, AsyncNPUFFNModelRunner):
             # The runner consults the session once per step; a second
             # predicate here would add Store round trips to the Pull hot path.
-            while self.model_runner.execute_connector_driven_step(event.is_set()):
-                if self.model_runner.effective_mode == "eager":
-                    torch.npu.synchronize()
+            with create_ffn_profile_recorder(self.model_runner) as recorder:
+                while self.model_runner.execute_connector_driven_step(
+                    event.is_set(),
+                    recorder,
+                ):
+                    if self.model_runner.effective_mode == "eager":
+                        torch.npu.synchronize()
+                        if recorder is not None:
+                            recorder.drain()
             self.model_runner.drain()
             self.model_runner.session.finish_receiver()
             return

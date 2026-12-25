@@ -16,6 +16,7 @@ from afd_plugin.compat.npu.profiler import (
     step_afd_npu_profiler,
     stop_afd_npu_profiler,
 )
+from afd_plugin.compat.npu.recorder import FFNProfileRecorder
 from afd_plugin.config import parse_afd_config
 from afd_plugin.connectors.metadata import AFDA2FTransferPayload
 from afd_plugin.connectors.npu.async_cam import (
@@ -266,7 +267,11 @@ class AsyncNPUFFNModelRunner:
             raise
 
     @torch.inference_mode()
-    def _submit_graph(self, count: int = 1) -> None:
+    def _submit_graph(
+        self,
+        count: int = 1,
+        recorder: FFNProfileRecorder | None = None,
+    ) -> None:
         self._check_graph_live()
         if (
             self._graph is None
@@ -278,15 +283,60 @@ class AsyncNPUFFNModelRunner:
             raise RuntimeError("Async FFN graph is not ready for replay")
         self._graph_pending = True  # A failed launch may already have queued work.
         try:
-            with torch.npu.stream(self._graph_stream):
-                for _ in range(count):
-                    self._graph.replay()
-                    self._graph_replay_count += 1
+            if recorder is None:
+                self._replay_graph(self._graph, count)
+            else:
+                self._replay_graph_with_recorder(self._graph, count, recorder)
         except Exception as exc:
             self._graph_failure = exc
             raise
 
-    def _complete_graph(self) -> bool:
+    def _replay_graph(self, graph: torch.npu.NPUGraph, count: int) -> None:
+        with torch.npu.stream(self._graph_stream):
+            for _ in range(count):
+                graph.replay()
+                self._graph_replay_count += 1
+
+    def _replay_graph_with_recorder(
+        self,
+        graph: torch.npu.NPUGraph,
+        count: int,
+        recorder: FFNProfileRecorder,
+    ) -> None:
+        with torch.npu.stream(self._graph_stream):
+            batch_info, group_list = self._get_graph_metadata()
+            for _ in range(count):
+                slot = recorder.acquire()
+
+                slot.events[0].record()  # replay starts
+                graph.replay()
+                slot.events[1].record()  # replay ends
+
+                recorder._copy_metadata_to_slot(
+                    slot=slot,
+                    batch_info=batch_info,
+                    group_list=group_list,
+                )
+
+                recorder.submit(slot)
+                self._graph_replay_count += 1
+
+    def _get_states(self, payload: AFDA2FTransferPayload) -> AFDAsyncTransferState:
+        states = cast(AFDAsyncTransferState, payload.context.states)
+        return states
+
+    def _get_graph_metadata(self) -> tuple[torch.Tensor, torch.Tensor]:
+        if self._mega_executor is not None:
+            return self._mega_executor.batch_info, self._mega_executor.group_list
+
+        assert self._graph_payload is not None
+        states = self._get_states(self._graph_payload)
+        assert states.token_nums_rankid_layeridx is not None
+        assert states.group_list is not None
+
+        return states.token_nums_rankid_layeridx, states.group_list
+
+    def _complete_graph(self, recorder: FFNProfileRecorder | None = None) -> bool:
         self._check_graph_live()
         if not self._graph_pending:
             raise RuntimeError("Async FFN has no pending replay")
@@ -298,6 +348,8 @@ class AsyncNPUFFNModelRunner:
         except Exception as exc:
             self._graph_failure = exc
             raise
+        if recorder is not None:
+            recorder.drain()
         self._graph_pending = False
         return True
 
@@ -356,7 +408,11 @@ class AsyncNPUFFNModelRunner:
         return expert_weight_signature(layers, capacity)
 
     @torch.inference_mode()
-    def execute_connector_driven_step(self, shutdown_requested: bool = False) -> bool:
+    def execute_connector_driven_step(
+        self,
+        shutdown_requested: bool = False,
+        recorder: FFNProfileRecorder | None = None,
+    ) -> bool:
         step_afd_npu_profiler(self.prof)
         if not self.session.keep_serving(shutdown_requested):
             return False
@@ -367,7 +423,7 @@ class AsyncNPUFFNModelRunner:
             self._first_step = False
         if self._graph is None:
             # Eager and graph modes use the same selected compute implementation.
-            self._ffn_forward_connector_driven()
+            self._ffn_forward_connector_driven(recorder=recorder)
             self.session.after_step()
             return True
         if not self._service_announced:
@@ -375,8 +431,8 @@ class AsyncNPUFFNModelRunner:
             self._service_announced = True
         # Match the reference's bounded submission count. Each DR still selects
         # ready work; this batch is not a request or model-forward boundary.
-        self._submit_graph(len(self.layer_ids))
-        return self._complete_graph()
+        self._submit_graph(len(self.layer_ids), recorder=recorder)
+        return self._complete_graph(recorder=recorder)
 
     def drain(self) -> None:
         self.session.drain(self._run_one_transaction)
@@ -394,20 +450,78 @@ class AsyncNPUFFNModelRunner:
         self,
         *,
         single: bool = False,
+        recorder: FFNProfileRecorder | None = None,
     ) -> torch.Tensor | None:
         assert self.model is not None
         rank_ffn_output = None
         for _ in self.layer_ids[:1] if single else self.layer_ids:
-            rank_ffn_output = self._run_ffn_transaction()
+            rank_ffn_output = self._run_ffn_transaction(recorder=recorder)
         return rank_ffn_output
 
     def _run_ffn_transaction(
-        self, *, retained_tensors: list[torch.Tensor] | None = None
+        self,
+        *,
+        recorder: FFNProfileRecorder | None = None,
+        retained_tensors: list[torch.Tensor] | None = None,
     ) -> torch.Tensor:
+        # Inject profile recorder
+        if recorder is not None:
+            return self._run_ffn_transaction_with_recorder(
+                recorder=recorder,
+                retained_tensors=retained_tensors,
+            )
+
         if self._mega_executor is not None:
             return self._mega_executor()
+
         assert self._layered_executor is not None
         payload = self.connector.recv_attn_output()
+        if retained_tensors is not None:
+            # A partial capture may already reference the received device buffers.
+            self._graph_payload = payload
+
+        states = self._get_states(payload)
+        assert states.token_nums_rankid_layeridx is not None
+        assert states.group_list is not None
+        assert states.dynamic_scales is not None
+
+        output = self._layered_executor(
+            payload.hidden_states,
+            states.dynamic_scales,
+            states.group_list,
+            states.token_nums_rankid_layeridx,
+            retained_tensors=retained_tensors,
+        )
+        if retained_tensors is not None:
+            self._graph_output = output
+        self.connector.send_ffn_output(output, payload.context)
+        return output
+
+    # Same steps as _run_ffn_transaction but adds probes for recorder
+    def _run_ffn_transaction_with_recorder(
+        self,
+        *,
+        recorder: FFNProfileRecorder,
+        retained_tensors: list[torch.Tensor] | None = None,
+    ) -> torch.Tensor:
+        slot = recorder.acquire()
+
+        if self._mega_executor is not None:
+            slot.events[0].record()  # start
+            output = self._mega_executor()
+            slot.events[1].record()  # end
+            recorder._copy_metadata_to_slot(
+                slot,
+                batch_info=self._mega_executor.batch_info,
+                group_list=self._mega_executor.group_list,
+            )
+            recorder.submit(slot)
+            return output
+
+        assert self._layered_executor is not None
+        slot.events[0].record()  # recv starts
+        payload = self.connector.recv_attn_output()
+        slot.events[1].record()  # recv ends
         if retained_tensors is not None:
             # A partial capture may already reference the received device buffers.
             self._graph_payload = payload
@@ -421,10 +535,19 @@ class AsyncNPUFFNModelRunner:
             states.group_list,
             states.token_nums_rankid_layeridx,
             retained_tensors=retained_tensors,
+            on_w13_finish=slot.events[2].record,
         )
         if retained_tensors is not None:
             self._graph_output = output
+        slot.events[3].record()  # w2 ends
         self.connector.send_ffn_output(output, payload.context)
+        slot.events[4].record()  # send ends
+        recorder._copy_metadata_to_slot(
+            slot,
+            batch_info=states.token_nums_rankid_layeridx[:3],
+            group_list=states.group_list,
+        )
+        recorder.submit(slot)
         return output
 
     @property

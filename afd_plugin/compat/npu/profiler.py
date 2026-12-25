@@ -29,6 +29,8 @@ _DEFAULT_WAIT_STEPS: Final[int] = 2
 _DEFAULT_WARMUP_STEPS: Final[int] = 1
 _DEFAULT_REPEAT: Final[int] = 1
 _DEFAULT_SKIP_FIRST_STEPS: Final[int] = 1500
+_DEFAULT_LEVEL: Final[str] = "Level2"
+_DEFAULT_AIC_METRICS: Final[str] = "AiCoreNone"
 _VLLM_TORCH_PROFILER_DIR_ENV: Final[str] = "VLLM_TORCH_PROFILER_DIR"
 
 
@@ -42,6 +44,8 @@ class AFDNPUProfilerConfig:
     skip_first: int
     trace_dir: str
     with_stack: bool
+    profiler_level: str
+    aic_metrics: str
 
 
 class AFDNPUProfiler(Protocol):
@@ -54,6 +58,9 @@ def afd_npu_profiler_config(role: AFDNPUProfilerRole) -> AFDNPUProfilerConfig:
     """Read plugin-owned profiler settings for an AFD NPU runner role."""
 
     prefix = _ENV_PREFIX[role]
+    profiler_level = os.getenv(f"{prefix}_LEVEL", _DEFAULT_LEVEL)
+    aic_metrics = os.getenv(f"{prefix}_AIC_METRICS", _DEFAULT_AIC_METRICS)
+
     return AFDNPUProfilerConfig(
         enabled=_env_bool(f"{prefix}_ENABLE", default=False),
         wait=_env_int(f"{prefix}_WAIT", default=_DEFAULT_WAIT_STEPS),
@@ -66,11 +73,37 @@ def afd_npu_profiler_config(role: AFDNPUProfilerRole) -> AFDNPUProfilerConfig:
         ),
         trace_dir=_env_dir(f"{prefix}_DIR", default=_DEFAULT_DIR[role]),
         with_stack=_env_bool(f"{prefix}_WITH_STACK", default=False),
+        profiler_level=profiler_level,
+        aic_metrics=aic_metrics,
     )
 
 
 def create_afd_npu_profiler(role: AFDNPUProfilerRole) -> AFDNPUProfiler | None:
     """Create a torch-npu profiler when the plugin-owned env enables it."""
+
+    def _get_profiler_level(
+        config: AFDNPUProfilerConfig,
+    ) -> torch_npu.profiler.ProfilerLevel:
+        profiler_level = getattr(
+            torch_npu.profiler.ProfilerLevel,
+            config.profiler_level,
+            None,
+        )
+        if profiler_level is None:
+            raise AttributeError(f"Unknown ProfilerLevel: {config.profiler_level}")
+
+        return profiler_level
+
+    def _get_aic_metrics(config: AFDNPUProfilerConfig) -> torch_npu.profiler.AiCMetrics:
+        aic_metrics = getattr(
+            torch_npu.profiler.AiCMetrics,
+            config.aic_metrics,
+            None,
+        )
+        if aic_metrics is None:
+            raise AttributeError(f"Unknown AiCMetrics: {config.aic_metrics}")
+
+        return aic_metrics
 
     config = afd_npu_profiler_config(role)
     if not config.enabled:
@@ -80,8 +113,8 @@ def create_afd_npu_profiler(role: AFDNPUProfilerRole) -> AFDNPUProfiler | None:
 
     experimental_config = torch_npu.profiler._ExperimentalConfig(
         export_type=torch_npu.profiler.ExportType.Text,
-        profiler_level=torch_npu.profiler.ProfilerLevel.Level2,
-        aic_metrics=torch_npu.profiler.AiCMetrics.AiCoreNone,
+        profiler_level=_get_profiler_level(config),
+        aic_metrics=_get_aic_metrics(config),
     )
     logger.info(
         "AFD NPU %s profiler enabled. Traces will be saved to: %s; with_stack=%s",

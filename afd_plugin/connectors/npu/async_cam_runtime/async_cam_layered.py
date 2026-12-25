@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import cast
 
 import torch
@@ -14,6 +15,9 @@ from afd_plugin.model_executor.ffn.npu.expert_weights import (
 )
 
 CAM_LAYER_INDEX = 2
+
+
+def _noop() -> None: ...
 
 
 class AsyncCAMLayeredExecutor:
@@ -71,6 +75,7 @@ class AsyncCAMLayeredExecutor:
         batch_info: torch.Tensor,
         *,
         retained_tensors: list[torch.Tensor] | None = None,
+        on_w13_finish: Callable[[], None] = _noop,
     ) -> torch.Tensor:
         layer_index = batch_info[CAM_LAYER_INDEX : CAM_LAYER_INDEX + 1]
         if self.layer_id_to_slot is not None:
@@ -79,6 +84,7 @@ class AsyncCAMLayeredExecutor:
             # The CANN tiling path checks the storage shape. A slice still
             # carries batch_info's larger storage, so materialize one element.
             layer_index = layer_index.clone()
+
         activation, scale = self.w13_op(
             hidden_states,
             self.w13,
@@ -92,6 +98,7 @@ class AsyncCAMLayeredExecutor:
             group_list_type=1,
             swiglu_limit=self.applied_swiglu_limit,
         )
+        on_w13_finish()
         output = self.w2_op(
             [activation],
             self.w2,
